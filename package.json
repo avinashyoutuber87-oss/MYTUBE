@@ -8,7 +8,8 @@
     "server": "node server.js",
     "admin:promote": "node scripts/promote-admin.js",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "start": "node server.js"
   },
   "dependencies": {
     "@capacitor/android": "^9.2.0",

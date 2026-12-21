@@ -78,18 +78,26 @@ function createEmailDelivery(env = process.env) {
 }
 
 const app = express();
-const db = new Database("mytube.db");
+const dataDir = process.env.MYTUBE_DATA_DIR || process.cwd();
+fs.mkdirSync(dataDir, { recursive: true });
+const dbPath = path.join(dataDir, "mytube.db");
+const db = new Database(dbPath);
 const emailDelivery = createEmailDelivery(process.env);
 const dummyPasswordHashPromise = bcrypt.hash(crypto.randomUUID(), 12);
 
 app.use(cors({
-  origin: process.env.FRONTEND_ORIGIN || "http://localhost:5173"
+  origin: [
+    process.env.FRONTEND_ORIGIN || "http://localhost:5173",
+    "http://localhost",
+    "https://localhost",
+    "capacitor://localhost"
+  ]
 }));
 app.use(express.json());
 
 db.pragma("foreign_keys = ON");
 
-const uploadDir = path.join(process.cwd(), "uploads");
+const uploadDir = process.env.MYTUBE_UPLOAD_DIR || path.join(dataDir, "uploads");
 fs.mkdirSync(uploadDir, { recursive: true });
 
 db.exec(`

@@ -1,21 +1,47 @@
+# Dependencies and build output
 node_modules/
 dist/
+.vite/
+coverage/
+
+# Environment files
 .env
 .env.*
 !.env.example
+
+# Databases and user data
 *.db
 *.db-*
 *.sqlite
 *.sqlite3
 uploads/
-*.zip
-*.log
-coverage/
-.vite/
 
-*.db.backup*
-
-release-artifacts/
+# Android signing secrets
 *.jks
 *.keystore
 keystore.properties
+
+# Release artifacts
+release-artifacts/
+*.apk
+*.aab
+
+# Backups and temporary files
+*.bak
+*.backup
+*-backup
+*.before-*
+*.log
+
+# Archives
+*.zip
+
+# IDE files
+.idea/
+.vscode/
+
+# Android generated files
+android/.gradle/
+android/build/
+android/app/build/
+android/keystore.properties
