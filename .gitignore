@@ -14,3 +14,8 @@ coverage/
 .vite/
 
 *.db.backup*
+
+release-artifacts/
+*.jks
+*.keystore
+keystore.properties

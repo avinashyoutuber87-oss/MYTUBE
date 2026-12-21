@@ -1,4 +1,3 @@
-
 import express from "express";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
@@ -152,6 +151,7 @@ addColumnIfMissing("videos", "status", "status TEXT NOT NULL DEFAULT 'pending'")
 addColumnIfMissing("videos", "rejection_reason", "rejection_reason TEXT");
 addColumnIfMissing("videos", "share_token", "share_token TEXT");
 addColumnIfMissing("videos", "duration_seconds", "duration_seconds REAL");
+addColumnIfMissing("videos", "thumbnail_filename", "thumbnail_filename TEXT");
 
 db.exec(`
   CREATE UNIQUE INDEX IF NOT EXISTS videos_share_token_unique
@@ -1093,7 +1093,7 @@ function executeSearch(query, options) {
     }
     videos = db.prepare(`
       SELECT v.id, v.user_id, v.title, v.description, v.category,
-             v.upload_type, v.duration_seconds, v.created_at,
+             v.upload_type, v.duration_seconds, v.thumbnail_filename, v.created_at,
              u.name AS creator_name,
              COALESCE(c.channel_name, u.name) AS channel_name,
              (SELECT COUNT(*) FROM video_views WHERE video_id = v.id) AS views,
@@ -1212,6 +1212,22 @@ const videoUpload = multer({
     cb(null, true);
   }
 });
+
+const thumbnailUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 2 * 1024 * 1024,
+    files: 1,
+    fields: 0
+  },
+  fileFilter: (req, file, cb) => {
+    const allowed = ["image/jpeg", "image/png", "image/webp"];
+    if (!allowed.includes(file.mimetype)) {
+      return cb(new Error("Only JPG, PNG and WebP thumbnails are allowed."));
+    }
+    cb(null, true);
+  }
+}).single("thumbnail");
 
 const channelImageLimits = {
   profile: 5 * 1024 * 1024,
@@ -2335,6 +2351,7 @@ app.get("/api/videos/my", authenticate, (req, res) => {
   const videos = db.prepare(`
     SELECT id, title, description, category,
            upload_type, visibility, status, rejection_reason, created_at,
+           thumbnail_filename,
            (SELECT COUNT(*) FROM video_views WHERE video_id = videos.id) AS views,
            (SELECT COUNT(*) FROM video_likes WHERE video_id = videos.id) AS likes,
            CASE
@@ -3576,7 +3593,7 @@ function getOwnedVideo(req, res) {
   }
 
   const video = db.prepare(
-    "SELECT id, user_id, filename FROM videos WHERE id = ?"
+    "SELECT id, user_id, filename, thumbnail_filename FROM videos WHERE id = ?"
   ).get(videoId);
   if (!video) {
     res.status(404).json({ message: "Video not found." });
@@ -3653,18 +3670,47 @@ app.delete("/api/videos/:id", authenticate, (req, res) => {
   const video = getOwnedVideo(req, res);
   if (!video) return;
 
-  db.prepare("DELETE FROM videos WHERE id = ?").run(video.id);
-  const filePath = path.join(uploadDir, video.filename);
-  if (fs.existsSync(filePath)) {
-    fs.unlinkSync(filePath);
+  if (!isSafeVideoFilename(video.filename)) {
+    return res.status(404).json({ message: "Video not found." });
   }
+
+  const filePath = path.join(uploadDir, video.filename);
+
+  try {
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+  } catch (error) {
+    console.error("Video file deletion failed:", error);
+    return res.status(500).json({ message: "Unable to delete video file." });
+  }
+
+  db.prepare("DELETE FROM videos WHERE id = ?").run(video.id);
+
+  // Remove the video's thumbnail after its database record is deleted.
+  const thumbnailFilename = video.thumbnail_filename;
+  if (
+    thumbnailFilename &&
+    path.basename(thumbnailFilename) === thumbnailFilename &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(jpg|png|webp)$/.test(thumbnailFilename)
+  ) {
+    try {
+      const thumbnailPath = path.join(videoThumbnailDir, thumbnailFilename);
+      if (fs.existsSync(thumbnailPath)) {
+        fs.unlinkSync(thumbnailPath);
+      }
+    } catch (thumbnailError) {
+      console.error("Video thumbnail cleanup failed:", thumbnailError);
+    }
+  }
+
   res.json({ message: "Video deleted.", videoId: video.id });
 });
 
 app.get("/api/videos/public", authenticateOptional, (req, res) => {
   const videos = db.prepare(`
     SELECT v.id, v.user_id, v.title, v.description, v.category,
-           v.upload_type, v.visibility, v.status, v.created_at,
+           v.upload_type, v.visibility, v.status, v.created_at, v.thumbnail_filename,
            COALESCE(c.channel_name, u.name) AS channel_name,
            (SELECT COUNT(*) FROM video_views WHERE video_id = v.id) AS views,
            (SELECT COUNT(*) FROM video_likes WHERE video_id = v.id) AS likes,
@@ -3692,7 +3738,7 @@ app.get("/api/videos/public", authenticateOptional, (req, res) => {
 app.get("/api/videos/shorts", authenticateOptional, (req, res) => {
   const videos = db.prepare(`
     SELECT v.id, v.user_id, v.title, v.description, v.category,
-           v.upload_type, v.visibility, v.status, v.created_at,
+           v.upload_type, v.visibility, v.status, v.created_at, v.thumbnail_filename,
            COALESCE(c.channel_name, u.name) AS channel_name,
            (SELECT COUNT(*) FROM video_views WHERE video_id = v.id) AS views,
            (SELECT COUNT(*) FROM video_likes WHERE video_id = v.id) AS likes,
@@ -4031,6 +4077,7 @@ app.get("/api/channels/:userId/videos", authenticateOptional, (req, res) => {
   const videos = db.prepare(`
     SELECT videos.id, videos.user_id, videos.title, videos.description,
            videos.category, videos.upload_type, videos.duration_seconds,
+           videos.thumbnail_filename,
            videos.created_at,
            (SELECT COUNT(*) FROM video_views vv WHERE vv.video_id = videos.id) AS views,
            (SELECT COUNT(*) FROM video_likes vl WHERE vl.video_id = videos.id) AS likes,
@@ -4682,7 +4729,19 @@ app.post(
   }
 );
 
+function isSafeVideoFilename(filename) {
+  return (
+    typeof filename === "string" &&
+    path.basename(filename) === filename &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(mp4|webm|ogv|mov)$/.test(filename)
+  );
+}
+
 function sendVideoFile(video, res, next) {
+  if (!isSafeVideoFilename(video.filename)) {
+    return res.status(404).json({ message: "Video not found." });
+  }
+
   res.sendFile(video.filename, { root: uploadDir }, error => {
     if (error) {
       next(error);
@@ -4733,6 +4792,168 @@ app.get("/api/videos/:id/stream", authenticateOptional, (req, res, next) => {
   sendVideoFile(video, res, next);
 });
 
+const videoThumbnailDir = path.join(uploadDir, "video-thumbnails");
+
+app.post("/api/videos/:id/thumbnail", authenticate, (req, res) => {
+  thumbnailUpload(req, res, async (uploadError) => {
+    if (uploadError) {
+      return res.status(uploadError.code === "LIMIT_FILE_SIZE" ? 413 : 400)
+        .json({ message: "Invalid thumbnail upload." });
+    }
+
+    let savedPath = null;
+
+    try {
+      const videoId = Number(req.params.id);
+
+      if (!Number.isSafeInteger(videoId) || videoId < 1) {
+        return res.status(400).json({ message: "Invalid video ID." });
+      }
+
+      if (!req.file || !Buffer.isBuffer(req.file.buffer)) {
+        return res.status(400).json({ message: "Thumbnail file is required." });
+      }
+
+      const video = db.prepare(
+        "SELECT id, user_id, thumbnail_filename FROM videos WHERE id = ?"
+      ).get(videoId);
+
+      if (!video || video.user_id !== req.userId) {
+        return res.status(404).json({ message: "Video not found." });
+      }
+
+      const format = detectChannelImageFormat(req.file.buffer);
+      const mimeFormats = {
+        "image/jpeg": "jpeg",
+        "image/png": "png",
+        "image/webp": "webp"
+      };
+
+      if (
+        !format ||
+        mimeFormats[req.file.mimetype] !== format ||
+        !isValidChannelImageSize(req.file.buffer, format, "profile")
+      ) {
+        return res.status(400).json({ message: "Invalid thumbnail image." });
+      }
+
+      await fs.promises.mkdir(videoThumbnailDir, { recursive: true });
+
+      const extension = format === "jpeg" ? "jpg" : format;
+      const filename = crypto.randomUUID() + "." + extension;
+      savedPath = path.join(videoThumbnailDir, filename);
+
+      await fs.promises.writeFile(savedPath, req.file.buffer, {
+        flag: "wx",
+        mode: 0o644
+      });
+
+      db.prepare(
+        "UPDATE videos SET thumbnail_filename = ? WHERE id = ? AND user_id = ?"
+      ).run(filename, videoId, req.userId);
+
+      const oldFilename = video.thumbnail_filename;
+
+      if (
+        oldFilename &&
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(jpg|png|webp)$/.test(oldFilename)
+      ) {
+        await fs.promises.unlink(path.join(videoThumbnailDir, oldFilename)).catch(() => {});
+      }
+
+      res.status(200).json({ message: "Thumbnail uploaded successfully." });
+    } catch (error) {
+      if (savedPath) {
+        await fs.promises.unlink(savedPath).catch(() => {});
+      }
+
+      console.error("Thumbnail upload error:", error);
+      res.status(500).json({ message: "Thumbnail upload failed." });
+    }
+  });
+});
+
+app.get("/api/videos/:id/thumbnail", authenticateOptional, (req, res, next) => {
+  const videoId = Number(req.params.id);
+
+  if (!Number.isSafeInteger(videoId) || videoId < 1) {
+    return res.status(400).json({ message: "Invalid video ID." });
+  }
+
+  const video = db.prepare(`
+    SELECT id, user_id, visibility, status, thumbnail_filename
+    FROM videos WHERE id = ?
+  `).get(videoId);
+
+  if (!video) return res.status(404).json({ message: "Thumbnail not found." });
+
+  const isApprovedPublic =
+    video.status === "approved" && video.visibility === "public";
+  const isOwner = req.userId === video.user_id;
+  const isAdmin = req.userRole === "admin";
+
+  if (!isApprovedPublic && !isOwner && !isAdmin) {
+    return res.status(404).json({ message: "Thumbnail not found." });
+  }
+
+  const filename = video.thumbnail_filename;
+  if (
+    !filename ||
+    path.basename(filename) !== filename ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(jpg|png|webp)$/.test(filename)
+  ) {
+    return res.status(404).json({ message: "Thumbnail not found." });
+  }
+
+  const contentTypes = {
+    jpg: "image/jpeg",
+    png: "image/png",
+    webp: "image/webp"
+  };
+
+  res.set("Cache-Control", "private, no-store");
+  res.set("X-Content-Type-Options", "nosniff");
+  res.type(contentTypes[path.extname(filename).slice(1)]);
+
+  res.sendFile(filename, { root: videoThumbnailDir }, (error) => {
+    if (error && !res.headersSent) next(error);
+  });
+});
+
+app.get("/api/videos/unlisted/:shareToken/thumbnail", (req, res, next) => {
+  const video = db.prepare(`
+    SELECT thumbnail_filename
+    FROM videos
+    WHERE share_token = ? AND visibility = 'unlisted' AND status = 'approved'
+  `).get(req.params.shareToken);
+
+  if (!video || !video.thumbnail_filename) {
+    return res.status(404).json({ message: "Thumbnail not found." });
+  }
+
+  const filename = video.thumbnail_filename;
+
+  if (
+    path.basename(filename) !== filename ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(jpg|png|webp)$/.test(filename)
+  ) {
+    return res.status(404).json({ message: "Thumbnail not found." });
+  }
+
+  const contentTypes = {
+    jpg: "image/jpeg",
+    png: "image/png",
+    webp: "image/webp"
+  };
+
+  res.set("Cache-Control", "private, no-store");
+  res.set("X-Content-Type-Options", "nosniff");
+  res.type(contentTypes[path.extname(filename).slice(1)]);
+
+  res.sendFile(filename, { root: videoThumbnailDir }, (error) => {
+    if (error && !res.headersSent) next(error);
+  });
+});
 app.use((req, res) => {
   res.status(404).json({ message: "API route not found." });
 });
@@ -4773,3 +4994,5 @@ if (!Number.isInteger(port) || port < 1 || port > 65535) {
 app.listen(port, () => {
   console.log(`MyTube Backend running at http://localhost:${port}`);
 });
+
+

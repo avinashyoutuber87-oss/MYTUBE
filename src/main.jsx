@@ -141,6 +141,26 @@ function getVideoFileUrl(videoId) {
   ).toString();
 }
 
+function getVideoPlaybackUrl(video) {
+  if (
+    video?.visibility === "unlisted" &&
+    typeof video.share_url === "string" &&
+    /^\/api\/videos\/unlisted\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/stream$/i.test(video.share_url)
+  ) {
+    const apiOrigin = new URL(API, window.location.origin).origin;
+    return new URL(video.share_url, apiOrigin).toString();
+  }
+
+  return getVideoFileUrl(video?.id);
+}
+
+function getVideoThumbnailUrl(videoId) {
+  return new URL(
+    `${API}/videos/${encodeURIComponent(videoId)}/thumbnail`,
+    window.location.origin
+  ).toString();
+}
+
 function getAnonymousViewSessionId() {
   const stored = sessionStorage.getItem(ANONYMOUS_VIEW_SESSION_KEY);
   if (
@@ -415,7 +435,7 @@ function getNotificationDescription(type) {
   return descriptions[type] || "sent you a notification";
 }
 
-function VideoPlayer({ video, onView, onWatchTime }) {
+function VideoPlayer({ video, onView, onWatchTime, token }) {
   const videoRef = useRef(null);
   const playerRef = useRef(null);
   const viewRecordedRef = useRef(false);
@@ -430,8 +450,58 @@ function VideoPlayer({ video, onView, onWatchTime }) {
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState(1);
   const [playerError, setPlayerError] = useState("");
+  const [thumbnailUrl, setThumbnailUrl] = useState("");
 
   watchCallbackRef.current = onWatchTime;
+
+  useEffect(() => {
+    let objectUrl = "";
+    const controller = new AbortController();
+
+    setThumbnailUrl("");
+
+    if (!video?.thumbnail_filename) {
+      return () => controller.abort();
+    }
+
+    let endpoint = `/videos/${encodeURIComponent(video.id)}/thumbnail`;
+
+    if (video.visibility === "unlisted" && typeof video.share_url === "string") {
+      const match = video.share_url.match(
+        /\/videos\/unlisted\/([^/?#]+)\/stream(?:[?#]|$)/
+      );
+
+      if (match) {
+        endpoint = `/videos/unlisted/${encodeURIComponent(match[1])}/thumbnail`;
+      }
+    }
+
+    const headers = token
+      ? { Authorization: `Bearer ${token}` }
+      : {};
+
+    fetch(API + endpoint, {
+      headers,
+      signal: controller.signal
+    })
+      .then(response => {
+        if (!response.ok) throw new Error("Thumbnail unavailable.");
+        return response.blob();
+      })
+      .then(blob => {
+        if (controller.signal.aborted) return;
+        objectUrl = URL.createObjectURL(blob);
+        setThumbnailUrl(objectUrl);
+      })
+      .catch(error => {
+        if (error.name !== "AbortError") setThumbnailUrl("");
+      });
+
+    return () => {
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [video?.id, video?.thumbnail_filename, video?.visibility, video?.share_url, token]);
 
   useEffect(() => {
     const element = videoRef.current;
@@ -582,7 +652,8 @@ function VideoPlayer({ video, onView, onWatchTime }) {
       <video
         ref={videoRef}
         className="watch-video"
-        src={getVideoFileUrl(video.id)}
+        src={getVideoPlaybackUrl(video)}
+        poster={thumbnailUrl || undefined}
         playsInline
         preload="metadata"
         onClick={togglePlayback}
@@ -723,6 +794,7 @@ function App() {
   const [uploadType, setUploadType] = useState("Regular Video");
 
   const [videoFile, setVideoFile] = useState(null);
+  const [thumbnailFile, setThumbnailFile] = useState(null);
   const [videoDurationSeconds, setVideoDurationSeconds] = useState(null);
   const [uploadMessage, setUploadMessage] = useState("");
   const [uploading, setUploading] = useState(false);
@@ -742,8 +814,9 @@ function App() {
   const [playerActionBusy, setPlayerActionBusy] = useState(false);
   const [shortVideos, setShortVideos] = useState([]);
   const [shortsLoading, setShortsLoading] = useState(false);
-  const [shortsError, setShortsError] = useState("");
   const [shortsReload, setShortsReload] = useState(0);
+  const [shortsError, setShortsError] = useState("");
+  const shortsViewsRecordedRef = useRef(new Set());
   const [likedShorts, setLikedShorts] = useState({});
   const [subscribedChannels, setSubscribedChannels] = useState({});
   const [videoComments, setVideoComments] = useState([]);
@@ -1583,6 +1656,7 @@ function App() {
       setPlayerNotice(
         error instanceof Error ? error.message : "Could not record this view."
       );
+      throw error;
     }
   }
 
@@ -2137,6 +2211,78 @@ function App() {
     }
   }
 
+  async function createVideoThumbnail(file) {
+    const objectUrl = URL.createObjectURL(file);
+    const video = document.createElement("video");
+
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = "metadata";
+    video.src = objectUrl;
+
+    try {
+      await new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error("Thumbnail timeout")), 15000);
+
+        video.onloadedmetadata = () => {
+          clearTimeout(timeout);
+          resolve();
+        };
+
+        video.onerror = () => {
+          clearTimeout(timeout);
+          reject(new Error("Could not read video"));
+        };
+      });
+
+      if (!Number.isFinite(video.duration) || video.duration <= 0) {
+        throw new Error("Invalid video duration");
+      }
+
+      const seekTime = Math.min(1, video.duration / 2);
+
+      await new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error("Video seek timeout")), 10000);
+
+        video.onseeked = () => {
+          clearTimeout(timeout);
+          resolve();
+        };
+
+        video.onerror = () => {
+          clearTimeout(timeout);
+          reject(new Error("Video seek failed"));
+        };
+
+        video.currentTime = seekTime;
+      });
+
+      const maxWidth = 1280;
+      const scale = Math.min(1, maxWidth / video.videoWidth);
+      const canvas = document.createElement("canvas");
+
+      canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+      canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+
+      const context = canvas.getContext("2d");
+      if (!context) throw new Error("Canvas unavailable");
+
+      context.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+      return await new Promise((resolve, reject) => {
+        canvas.toBlob(
+          blob => blob ? resolve(blob) : reject(new Error("Thumbnail creation failed")),
+          "image/jpeg",
+          0.85
+        );
+      });
+    } finally {
+      video.pause();
+      video.removeAttribute("src");
+      video.load();
+      URL.revokeObjectURL(objectUrl);
+    }
+  }
   async function handleVideoUpload(e) {
     e.preventDefault();
     setUploadMessage("");
@@ -2151,23 +2297,34 @@ function App() {
       return;
     }
 
-    const formData = new FormData();
-
-    formData.append("video", videoFile);
-    formData.append("title", videoTitle);
-    formData.append("description", videoDescription);
-    formData.append("category", videoCategory);
-    formData.append("visibility", videoVisibility);
-
-    // Send video type to backend
-    formData.append("uploadType", uploadType);
-    if (videoDurationSeconds !== null) {
-      formData.append("durationSeconds", String(videoDurationSeconds));
-    }
+    const selectedVideoFile = videoFile;
+    const selectedThumbnailFile = thumbnailFile;
+    let thumbnailBlob = selectedThumbnailFile;
 
     setUploading(true);
 
     try {
+      if (!thumbnailBlob) {
+        try {
+          thumbnailBlob = await createVideoThumbnail(selectedVideoFile);
+        } catch (thumbnailError) {
+          console.warn("Thumbnail generation skipped:", thumbnailError);
+        }
+      }
+
+      const formData = new FormData();
+
+      formData.append("video", selectedVideoFile);
+      formData.append("title", videoTitle);
+      formData.append("description", videoDescription);
+      formData.append("category", videoCategory);
+      formData.append("visibility", videoVisibility);
+      formData.append("uploadType", uploadType);
+
+      if (videoDurationSeconds !== null) {
+        formData.append("durationSeconds", String(videoDurationSeconds));
+      }
+
       const data = await requestApi("/videos/upload", {
         method: "POST",
         headers: {
@@ -2176,11 +2333,34 @@ function App() {
         body: formData
       });
 
-      setUploadMessage(data.message || "Video uploaded successfully!");
+      let finalMessage = data.message || "Video uploaded successfully!";
+
+      if (thumbnailBlob && data.videoId) {
+        try {
+          const thumbnailData = new FormData();
+          thumbnailData.append("thumbnail", thumbnailBlob, selectedThumbnailFile?.name || "thumbnail.jpg");
+
+          await requestApi(`/videos/${data.videoId}/thumbnail`, {
+            method: "POST",
+            headers: {
+              Authorization: "Bearer " + token
+            },
+            body: thumbnailData
+          });
+        } catch (thumbnailError) {
+          console.warn("Thumbnail upload skipped:", thumbnailError);
+          finalMessage += " Video uploaded, but its thumbnail could not be saved.";
+        }
+      } else {
+        finalMessage += " Video uploaded without a custom thumbnail.";
+      }
+
+      setUploadMessage(finalMessage);
 
       setVideoTitle("");
       setVideoDescription("");
       setVideoFile(null);
+      setThumbnailFile(null);
       setVideoDurationSeconds(null);
       setUploadType("Regular Video");
       setCreatorVideosReload(value => value + 1);
@@ -2197,7 +2377,6 @@ function App() {
       setUploading(false);
     }
   }
-
   const filteredVideos = publicVideos.filter((video) => {
     const matchesCategory =
       activeCategory === "All" ||
@@ -2781,6 +2960,38 @@ function App() {
                 />
               </label>
 
+                            <label className="file-area">
+                <UploadCloud size={36} />
+                <strong>
+                  {thumbnailFile ? thumbnailFile.name : "Choose Custom Thumbnail"}
+                </strong>
+                <span>Optional · JPG, PNG or WebP · Maximum 2 MB</span>
+                <input
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  onChange={(e) => {
+                    const selected = e.target.files?.[0] || null;
+                    setUploadMessage("");
+
+                    if (selected && selected.size > 2 * 1024 * 1024) {
+                      setThumbnailFile(null);
+                      e.target.value = "";
+                      setUploadMessage("Thumbnail must be under 2 MB.");
+                      return;
+                    }
+
+                    if (selected && !["image/jpeg", "image/png", "image/webp"].includes(selected.type)) {
+                      setThumbnailFile(null);
+                      e.target.value = "";
+                      setUploadMessage("Choose a JPG, PNG or WebP image.");
+                      return;
+                    }
+
+                    setThumbnailFile(selected);
+                  }}
+                />
+              </label>
+
               <p className="muted">
                 Maximum file size: 100 MB
               </p>
@@ -2922,6 +3133,17 @@ function App() {
                     )}
                   </div>
                   <div className="studio-video-actions">
+                    {video.status === "approved" &&
+                      (video.visibility === "public" ||
+                        (video.visibility === "unlisted" && video.share_url)) && (
+                        <button
+                          type="button"
+                          className="edit-video-button"
+                          onClick={() => { setShowUpload(false); setWatchVideo(video); }}
+                        >
+                          Preview
+                        </button>
+                      )}
                     {video.share_url && (
                       <button
                         type="button"
@@ -3942,6 +4164,7 @@ function App() {
                               >
                                 <video
                                   src={getVideoFileUrl(video.id)}
+                                  poster={video.thumbnail_filename ? getVideoThumbnailUrl(video.id) : undefined}
                                   muted
                                   playsInline
                                   preload="metadata"
@@ -4110,7 +4333,7 @@ function App() {
                         {searchResults.videos.map(video => (
                           <article className="search-video-card" key={video.id}>
                             <button type="button" className={`search-video-preview ${video.upload_type === "Short Video" ? "is-short" : ""}`} onClick={() => setWatchVideo(video)} aria-label={`Watch ${video.title}`}>
-                              <video src={getVideoFileUrl(video.id)} muted playsInline preload="metadata" />
+                              <video src={getVideoFileUrl(video.id)} poster={video.thumbnail_filename ? getVideoThumbnailUrl(video.id) : undefined} muted playsInline preload="metadata" />
                               <span><Play size={19} fill="currentColor" /></span>
                             </button>
                             <div className="search-video-copy">
@@ -4275,10 +4498,22 @@ function App() {
                         <video
                           className="short-video-player"
                           src={getVideoFileUrl(video.id)}
+                          poster={video.thumbnail_filename ? getVideoThumbnailUrl(video.id) : undefined}
                           controls
                           loop
                           playsInline
                           preload="metadata"
+                          onPlay={async () => {
+                            if (shortsViewsRecordedRef.current.has(video.id)) return;
+
+                            shortsViewsRecordedRef.current.add(video.id);
+
+                            try {
+                              await recordVideoView(video.id);
+                            } catch (error) {
+                              shortsViewsRecordedRef.current.delete(video.id);
+                            }
+                          }}
                           aria-label={video.title}
                         />
 
@@ -4436,6 +4671,7 @@ function App() {
                   <div className="thumbnail has-video">
                     <video
                       src={getVideoFileUrl(video.id)}
+                      poster={video.thumbnail_filename ? getVideoThumbnailUrl(video.id) : undefined}
                       muted
                       playsInline
                       preload="metadata"
@@ -4470,7 +4706,7 @@ function App() {
                     >
                       {video.channel_name}
                     </button>
-                      <p>{video.category} · {new Date(video.created_at).toLocaleDateString()}</p>
+                      <p>{Number(video.views || 0).toLocaleString()} views · {video.category} · {new Date(video.created_at).toLocaleDateString()}</p>
                     </div>
                   </div>
 
@@ -4555,6 +4791,7 @@ function App() {
                   video={watchVideo}
                   onView={recordVideoView}
                   onWatchTime={token ? recordVideoWatchTime : undefined}
+                  token={token}
                 />
                 <section className="watch-details">
                   <div className="watch-title-row">
@@ -4886,3 +5123,4 @@ createRoot(document.getElementById("root")).render(
     <App />
   </React.StrictMode>
 );
+
